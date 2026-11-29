@@ -347,7 +347,9 @@ def credential_command(args):
                 raise ValueError("Rotation cannot re-enable a revoked identity")
             token = secrets.token_urlsafe(48)
             client = ClientPolicy(
-                client_id=args.client_id, token_sha256=fingerprint(token)
+                client_id=args.client_id,
+                token_sha256=fingerprint(token),
+                onboarding_owner=getattr(args, "onboarding_owner", False),
             )
             if current:
                 client = current.model_copy(update={"token_sha256": fingerprint(token)})

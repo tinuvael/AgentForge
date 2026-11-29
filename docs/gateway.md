@@ -465,3 +465,43 @@ its source ToolJob for server-side ownership/tool authorization, including input
 on new submissions. `read_shared` and `cancel_shared` remain independent. Add
 `--specialists /absolute/private/specialists.toml` to `gateway serve` only after
 private store setup. See [specialist policy and artifact retrieval](specialists.md).
+
+## Owner-approved local project onboarding
+
+On a direct numeric loopback Gateway, an operator may opt a client in by adding
+`list_onboarding_workers` and `prepare_local_project` to its tools and supplying
+`onboarding_workers` with explicitly approved Worker IDs. The client must already
+have `repo_explorer` and `delegate_task`. Discovery lists configured inference
+Workers with tools enabled, a numeric loopback endpoint, and local trust. Proxy
+and remote configurations do not expose onboarding. This opt-in grants no
+Project access. Existing authorization stays in effect.
+
+Provision a separate identity using an operator-only credential destination
+outside the repository and outside Codex's filesystem and environment access.
+The operator identity has no MCP tools, Projects or Agents.
+
+```powershell
+agentforge gateway client-add --auth <private-policy> --client-id onboarding-owner --onboarding-owner --token-file <operator-only-output>
+agentforge gateway onboarding-review <request-id> --gateway-url http://127.0.0.1:8766
+```
+
+The review command requests the owner bearer without echo. To read it from an
+operator-only store, pass `--token-file` in an interactive operator terminal.
+Review the canonical exact Git root and selected scope, then type `approve` or
+`reject`. The Gateway authenticates the owner separately from the requester,
+requires the review nonce, and rechecks the root identity and Worker before
+approval. The requester's own bearer cannot approve. Preparation does not probe
+the requested root. Protect the operator token and policy directory as you would
+other Gateway administrator credentials.
+
+Identical preparation reuses a pending request. Rejection grants no access and
+remains visible until expiry. Requests and reviews expire after 15 minutes or
+when the Gateway stops. Approval persists. The running Gateway reuses or creates
+one registration and publishes the narrow grant with the private policy
+compare-and-swap API. If publication fails after registration, the root remains
+ungranted and a subsequent owner-approved retry reuses the registration.
+The grant permits direct read-only Explorer tasks on one pinned, local Worker
+and access to the client’s own results. It enforces `local_only` and does not
+confer coding, Council, workflow, specialist or shared Task access, even if the
+same client has such rights elsewhere. A changed Worker configuration requires
+operator review before reuse.

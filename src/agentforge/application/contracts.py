@@ -136,6 +136,7 @@ class Capabilities(Contract):
     coding_operations: tuple[str, ...] = ()
     workflow_operations: tuple[str, ...] = ()
     specialist_operations: tuple[str, ...] = ()
+    onboarding_operations: tuple[str, ...] = ()
     council_max_participants: Literal[16] = MAX_PARTICIPANTS
     repository_access: Literal[
         "central_host_agent_allowlisted_read_only",
@@ -192,6 +193,17 @@ class WorkersPage(Contract):
 class AgentsPage(Contract):
     agents: tuple[AgentInfo, ...] = Field(max_length=100)
     next_offset: int | None
+
+
+class PrepareOnboarding(Contract):
+    root_path: str = Field(min_length=1, max_length=4096)
+    worker_id: Identifier
+
+
+class OnboardingStatus(Contract):
+    state: Literal["pending", "approved", "rejected"]
+    request_id: UUID | None = None
+    project_id: UUID | None = None
 
 
 class ExecutionSummary(Contract):

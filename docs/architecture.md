@@ -449,3 +449,14 @@ read-only request from a dedicated Project UUID after the normal Task claim.
 TaskEngine owns the SSH attempt and uses the usual result and observation paths.
 The standalone Linux launcher has no Project or SQLite access. Inference
 Workers still use Provider adapters and local repository tools.
+
+## Local project onboarding
+
+Owner approval runs through a separate loopback Gateway operator endpoint.
+The MCP discovery and preparation calls only operate on bounded, expiring
+in-memory requests. The Gateway verifies separate operator authorization and
+a scoped review nonce, then rechecks the exact Git root identity and pinned
+local Worker. It reuses the existing Project Registry and credential policy
+compare-and-swap publication. No request creates a second executor. Project
+registration by itself confers no client permissions. Onboarded grants are
+enforced by the shared application access layer.

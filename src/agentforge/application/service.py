@@ -56,7 +56,7 @@ from agentforge.telemetry.service import TelemetryService
 from agentforge.tools.service import RepositoryTools
 from agentforge.workers.config import WorkersConfig, load_workers
 from agentforge.workers.diagnostic_service import WorkerDiagnosticsService
-from agentforge.workers.policy import WorkerPolicy
+from agentforge.workers.policy import WorkerPolicy, literal_loopback
 
 
 def snapshot(task: Task) -> TaskSnapshot:
@@ -430,6 +430,25 @@ class Application:
 
     def agent_definition(self, agent_id):
         return self._agents.get(agent_id)
+
+    def local_onboarding_target(self, worker_id):
+        worker = self._workers.get(worker_id)
+        agent = self.agent_definition("repo_explorer")
+        if (
+            not agent
+            or agent.workspace_mode != "project_readonly"
+            or not worker
+            or worker.kind != "inference_worker"
+            or worker.supports_tools is not True
+            or self.worker_policy.trust(worker) != "local"
+        ):
+            return None
+        connection = self.worker_policy.connection(worker)
+        endpoint = connection.base_url if connection else worker.endpoint
+        # Require a numeric loopback address for onboarding, without DNS aliases.
+        if endpoint and endpoint.host != "localhost" and literal_loopback(endpoint):
+            return self.worker_policy.binding(worker)["target_fingerprint"]
+        return None
 
     def configuration_counts(self, *, worker_ids, agent_ids):
         return (
