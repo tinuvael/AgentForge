@@ -244,3 +244,20 @@ remain insufficient evidence for runtime or physical-device acceptance.
 
 The installed-wheel smoke also installs/inspects/removes the integration in a
 fresh temporary home and launches its generated stdio argv without inference.
+
+## Owner-approved local repository onboarding
+
+Use the global AgentForge policy from the existing Codex integration setup.
+Keep the authenticated Gateway connection and its approval settings. For
+suitable read-only analysis, Codex finds the absolute Git root and searches
+for that exact root among authorized projects. Only when it is absent and the
+live catalog offers both onboarding tools, Codex selects a Worker from
+`list_onboarding_workers` and calls `prepare_local_project`.
+
+A pending reply carries a request ID for the separate operator review command.
+After the owner acts, Codex rechecks the same root and Worker. Approved projects
+are available to subsequent chats through normal discovery. On rejection or
+missing authorization the chat continues with direct analysis. Routine prompts
+do not require project or Worker IDs.
+
+See [Gateway onboarding setup and review](gateway.md#owner-approved-local-project-onboarding).

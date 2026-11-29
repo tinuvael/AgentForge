@@ -18,7 +18,10 @@ from agentforge.application.contracts import (
     SafeError,
 )
 from agentforge.application.service import Application, ServiceError
-from agentforge.application.tool_contracts import TOOL_CONTRACTS
+from agentforge.application.tool_contracts import (
+    ONBOARDING_TOOL_CONTRACTS,
+    TOOL_CONTRACTS,
+)
 from agentforge.coding.models import CodingError
 from agentforge.core.policy import PolicyDenied, PolicyStorageError
 from agentforge.councils.models import CouncilNotFound, InvalidCouncil
@@ -156,7 +159,10 @@ def create_server(
             "Council participants are independent; the external director judges."
         ),
     )
-    contracts = {tool.name: tool for tool in TOOL_CONTRACTS}
+    catalog = (
+        TOOL_CONTRACTS + ONBOARDING_TOOL_CONTRACTS if client_access else TOOL_CONTRACTS
+    )
+    contracts = {tool.name: tool for tool in catalog}
 
     @server.list_tools()
     async def list_tools():
@@ -175,7 +181,7 @@ def create_server(
                     in {"delegate_task", "delegate_council", "submit_tool_job"},
                 ),
             )
-            for t in TOOL_CONTRACTS
+            for t in catalog
             if access is None or access.allows(t.name)
         ]
 

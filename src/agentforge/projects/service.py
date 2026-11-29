@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from uuid import UUID, uuid4
 
 from agentforge.core.policy import EgressPolicy
@@ -56,6 +57,40 @@ class ProjectRegistry:
                 observed,
             )
         )
+
+    def observe_exact_git_root(self, path):
+        supplied = Path(path)
+        root = self.filesystem.canonical_root(path, base_directory=self._base_directory)
+        if supplied != root or root == root.parent:
+            raise InvalidProjectPath("Supply the canonical Git checkout root")
+        identity = self.filesystem.observe_root(root)
+        with self.filesystem.anchored_root(root, identity) as handle:
+            marker = self.filesystem.stat(handle, ".git")
+            if identity.kind == "posix" and not (
+                S_ISDIR(marker.st_mode) or S_ISREG(marker.st_mode)
+            ):
+                raise InvalidProjectPath("Git metadata must not be a symlink")
+            git = inspect_git(handle)
+            if git.status != "repository" or git.repository_root != root:
+                raise InvalidProjectPath("Supply the exact Git checkout root")
+        return root, identity
+
+    def ensure_observed_root(self, root, identity):
+        """Reuse or register a root already reviewed by the local operator."""
+        with self.filesystem.anchored_root(root, identity):
+            project = self._repository.find_by_root(root)
+            if project is None:
+                try:
+                    return self._repository.add(
+                        Project(
+                            uuid4(), root.name[:255], root, datetime.now(UTC), identity
+                        )
+                    )
+                except ProjectAlreadyRegistered:
+                    project = self._repository.find_by_root(root)
+            if project is None or project.root_identity != identity:
+                raise InvalidProjectPath("The approved root identity changed")
+            return project
 
     def set_egress_policy(
         self, project_id: UUID | str, policy: EgressPolicy

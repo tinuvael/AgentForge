@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agentforge.application.contracts import ProjectInfo, ProjectsPage
 from agentforge.application.errors import ServiceError
+from agentforge.core.policy import DEFAULT_TASK_POLICY, EgressPolicy
 from agentforge.councils.models import CouncilNotFound
 from agentforge.projects.errors import ProjectNotFound
 from agentforge.specialists.models import SpecialistError
@@ -34,6 +35,8 @@ Tool = Literal[
     "list_workers",
     "suggest_workers",
     "list_agents",
+    "list_onboarding_workers",
+    "prepare_local_project",
     "delegate_task",
     "get_task",
     "watch_task",
@@ -66,6 +69,13 @@ class ProjectGrant(PolicyModel):
     # Empty grants allow no Worker.
     workers: tuple[Name, ...] = Field(default=(), max_length=256)
     specialists: tuple[Name, ...] = Field(default=(), max_length=128)
+    onboarding_target: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def narrow_onboarding(self):
+        if self.onboarding_target and (len(self.workers) != 1 or self.specialists):
+            raise ValueError("Onboarded projects require one Worker and no specialists")
+        return self
 
 
 class ClientPolicy(PolicyModel):
@@ -79,11 +89,23 @@ class ClientPolicy(PolicyModel):
     read_shared: bool = False
     cancel_shared: bool = False
     coding_submit: bool = False
+    onboarding_workers: tuple[Name, ...] = Field(default=(), max_length=32)
+    onboarding_owner: bool = False
 
     @model_validator(mode="after")
     def unique_projects(self):
         if len({p.project_id for p in self.projects}) != len(self.projects):
             raise ValueError("Duplicate Project grants")
+        if self.onboarding_owner and (
+            self.tools
+            or self.projects
+            or self.agents
+            or self.onboarding_workers
+            or self.read_shared
+            or self.cancel_shared
+            or self.coding_submit
+        ):
+            raise ValueError("Onboarding owners must use a separate operator identity")
         return self
 
 
@@ -100,13 +122,38 @@ class Policies(PolicyModel):
 
 
 class ClientApplication:
-    def __init__(self, application, principal: Callable[[], ClientPolicy], limits):
+    def __init__(
+        self,
+        application,
+        principal: Callable[[], ClientPolicy],
+        limits,
+        *,
+        onboarding=None,
+    ):
         self.app = application
         self.principal = principal
         self.limits = limits
+        self.onboarding = onboarding
 
     def allows(self, tool):
-        return tool in self.principal().tools
+        client = self.principal()
+        if tool in {"list_onboarding_workers", "prepare_local_project"}:
+            return bool(
+                self.onboarding and client.onboarding_workers and tool in client.tools
+            )
+        return tool in client.tools
+
+    def list_onboarding_workers(self, **page):
+        client = self.require("list_onboarding_workers")
+        if not self.onboarding or not client.onboarding_workers:
+            raise ServiceError("access_denied")
+        return self.onboarding.workers(client, **page)
+
+    def prepare_local_project(self, **fields):
+        client = self.require("prepare_local_project")
+        if not self.onboarding or not client.onboarding_workers:
+            raise ServiceError("access_denied")
+        return self.onboarding.prepare(client, **fields)
 
     def require(self, tool):
         client = self.principal()
@@ -115,14 +162,17 @@ class ClientApplication:
         return client
 
     @staticmethod
-    def binding(client, project_id, agent_id, worker_ids):
+    def binding(client, project_id, agent_id, worker_ids, *, allow_onboarding=False):
         grant = next((p for p in client.projects if p.project_id == project_id), None)
         if (
             grant is None
             or agent_id not in client.agents
             or any(w not in grant.workers for w in worker_ids)
+            or grant.onboarding_target
+            and (not allow_onboarding or agent_id != "repo_explorer")
         ):
             raise ServiceError("access_denied")
+        return grant
 
     def task(self, tool, task_id):
         client = self.require(tool)
@@ -130,8 +180,16 @@ class ClientApplication:
             task = self.app.tasks.get_task(task_id)
         except TaskNotFound:
             raise ServiceError("access_denied") from None
-        self.binding(client, task.project_id, task.agent_id, (task.worker_id,))
-        if task.client_id != client.client_id and not client.read_shared:
+        grant = self.binding(
+            client,
+            task.project_id,
+            task.agent_id,
+            (task.worker_id,),
+            allow_onboarding=tool in {"get_task", "watch_task"},
+        )
+        if task.client_id != client.client_id and (
+            grant.onboarding_target or not client.read_shared
+        ):
             raise ServiceError("access_denied")
         if tool in {"cancel_task", "cleanup_coding_workspace"} and (
             task.client_id != client.client_id and not client.cancel_shared
@@ -223,10 +281,25 @@ class ClientApplication:
         client = self.require("agentforge_status")
         current = self.app.status()
         counts = self.app.tasks.visible_active_counts(
-            project_workers=tuple((p.project_id, p.workers) for p in client.projects),
+            project_workers=tuple(
+                (p.project_id, p.workers)
+                for p in client.projects
+                if not p.onboarding_target
+            ),
             agents=client.agents,
             client_id=None if client.read_shared else client.client_id,
         )
+        onboarded = tuple(
+            (p.project_id, p.workers) for p in client.projects if p.onboarding_target
+        )
+        if onboarded and "repo_explorer" in client.agents:
+            own = self.app.tasks.visible_active_counts(
+                project_workers=onboarded,
+                agents=("repo_explorer",),
+                client_id=client.client_id,
+            )
+            for state, count in own.items():
+                counts[state] = counts.get(state, 0) + count
         projects = 0
         for grant in client.projects:
             try:
@@ -254,15 +327,24 @@ class ClientApplication:
         current = self.app.capabilities()
         return current.model_copy(
             update={
-                field: tuple(t for t in getattr(current, field) if t in client.tools)
-                for field in (
-                    "task_operations",
-                    "advisory_operations",
-                    "council_operations",
-                    "coding_operations",
-                    "specialist_operations",
-                    "workflow_operations",
-                )
+                "onboarding_operations": tuple(
+                    tool
+                    for tool in ("list_onboarding_workers", "prepare_local_project")
+                    if self.allows(tool)
+                ),
+                **{
+                    field: tuple(
+                        t for t in getattr(current, field) if t in client.tools
+                    )
+                    for field in (
+                        "task_operations",
+                        "advisory_operations",
+                        "council_operations",
+                        "coding_operations",
+                        "specialist_operations",
+                        "workflow_operations",
+                    )
+                },
             }
         )
 
@@ -275,10 +357,24 @@ class ClientApplication:
 
     def delegate_task(self, **fields):
         client = self.require("delegate_task")
-        self.binding(
-            client, fields["project_id"], fields["agent_id"], (fields["worker_id"],)
+        grant = self.binding(
+            client,
+            fields["project_id"],
+            fields["agent_id"],
+            (fields["worker_id"],),
+            allow_onboarding=True,
         )
         agent = self.app.agent_definition(fields["agent_id"])
+        if grant.onboarding_target:
+            policy = fields.get("task_policy", DEFAULT_TASK_POLICY)
+            if (
+                self.app.local_onboarding_target(fields["worker_id"])
+                != grant.onboarding_target
+                or policy.egress is not None
+                and policy.egress != EgressPolicy()
+            ):
+                raise ServiceError("access_denied")
+            fields["task_policy"] = policy.model_copy(update={"egress": EgressPolicy()})
         if (
             agent
             and agent.workspace_mode == "isolated_write"
@@ -394,7 +490,11 @@ class ClientApplication:
     def specialist_grant(self, operation, project_id, tool_id=None):
         client = self.require(operation)
         grant = next((p for p in client.projects if p.project_id == project_id), None)
-        if grant is None or (tool_id is not None and tool_id not in grant.specialists):
+        if (
+            grant is None
+            or grant.onboarding_target
+            or (tool_id is not None and tool_id not in grant.specialists)
+        ):
             raise ServiceError("access_denied")
         return client, grant
 

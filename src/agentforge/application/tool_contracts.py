@@ -13,7 +13,9 @@ from agentforge.application.contracts import (
     DelegateArguments,
     DelegateCouncilArguments,
     NoArguments,
+    OnboardingStatus,
     PageArguments,
+    PrepareOnboarding,
     ProjectsPage,
     Status,
     SuggestArguments,
@@ -47,6 +49,29 @@ class ToolContract:
     arguments: type[BaseModel]
     response: type[BaseModel]
     read_only: bool = True
+
+
+ONBOARDING_TOOL_CONTRACTS = (
+    ToolContract(
+        "list_onboarding_workers",
+        "list_onboarding_workers",
+        "List operator-allowed local inference Workers for an unknown exact Git root. "
+        "Select one explicitly.",
+        PageArguments,
+        WorkersPage,
+    ),
+    ToolContract(
+        "prepare_local_project",
+        "prepare_local_project",
+        "Prepare or recheck owner review for an exact absolute Git root and explicit "
+        "Worker. Use when list_projects has no authorized exact-root binding. "
+        "Pending grants no access. Give the request ID to the owner for gateway "
+        "onboarding-review. After approval, reuse the Project.",
+        PrepareOnboarding,
+        OnboardingStatus,
+        False,
+    ),
+)
 
 
 TOOL_CONTRACTS = (

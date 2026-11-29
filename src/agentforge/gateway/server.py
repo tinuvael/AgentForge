@@ -17,16 +17,23 @@ from mcp.server.auth.middleware.bearer_auth import (
 )
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 from agentforge.application.access import ClientApplication
+from agentforge.application.errors import ServiceError
 from agentforge.application.service import Application
-from agentforge.gateway.auth import CredentialStore, credential_command
-from agentforge.mcp.server import _SafeDiagnostics, create_server
+from agentforge.gateway.auth import (
+    CredentialStore,
+    PolicyUpdateConflict,
+    credential_command,
+)
+from agentforge.gateway.onboarding import Decision, Onboarding, local_request
+from agentforge.mcp.server import _SafeDiagnostics, create_server, safe_error
 from agentforge.web.combined import CompanionConfig, companion_http
 
 
@@ -221,12 +228,15 @@ def create_gateway(
         # session-inherited ContextVar: it can retain stale authentication.
         user = context.request.scope.get("user") if context.request else None
         if not isinstance(user, AuthenticatedUser) or not user.access_token.subject:
-            from agentforge.application.errors import ServiceError
-
             raise ServiceError("access_denied")
         digest = user.access_token.subject
         return ClientApplication(
-            runtime["application"], partial(credentials.principal, digest), config
+            runtime["application"],
+            partial(credentials.principal, digest),
+            config,
+            onboarding=runtime["onboarding"]
+            if local_request(context.request, config)
+            else None,
         )
 
     server = create_server(
@@ -241,6 +251,7 @@ def create_gateway(
             application, partial(credentials.client, client_id), config
         )
         runtime["application"] = application
+        runtime["onboarding"] = Onboarding(application, credentials)
         manager = StreamableHTTPSessionManager(
             server,
             stateless=False,
@@ -273,13 +284,56 @@ def create_gateway(
         async def __call__(self, scope, receive, send):
             await runtime["manager"].handle_request(scope, receive, send)
 
+    async def review_onboarding(request):
+        # A browser origin (even one allowed for MCP) and proxied peers cannot
+        # access the separate operator endpoint.
+        user = request.scope.get("user")
+        try:
+            if (
+                not local_request(request, config)
+                or "origin" in request.headers
+                or not isinstance(user, AuthenticatedUser)
+                or not user.access_token.subject
+            ):
+                raise ServiceError("access_denied")
+            digest = user.access_token.subject
+            if not credentials.principal(digest).onboarding_owner:
+                raise ServiceError("access_denied")
+            onboarding = runtime["onboarding"]
+            request_id = request.path_params["request_id"]
+            if request.method == "GET":
+                data = onboarding.review(request_id, digest)
+            else:
+                decision = Decision.model_validate_json(await request.body())
+                data = onboarding.decide(request_id, digest, decision).model_dump(
+                    mode="json"
+                )
+            return JSONResponse(data, headers={"Cache-Control": "no-store"})
+        except ValidationError:
+            return JSONResponse({"code": "invalid_arguments"}, 400)
+        except PolicyUpdateConflict:
+            return JSONResponse({"code": "policy_update_conflict"}, 409)
+        except Exception as error:
+            code = safe_error(error).code
+            status = {
+                "access_denied": 403,
+                "invalid_arguments": 400,
+                "resource_limit": 409,
+            }
+            return JSONResponse({"code": code}, status.get(code, 503))
+
     web = Starlette(
         routes=[
             Route(
                 "/mcp",
                 RequireAuthMiddleware(Endpoint(), required_scopes=[]),
                 methods=["GET", "POST", "DELETE"],
-            )
+            ),
+            Route(
+                "/onboarding/{request_id:uuid}",
+                review_onboarding,
+                methods=["GET", "POST"],
+            ),
         ],
         lifespan=lifespan,
     )
@@ -348,6 +402,10 @@ async def serve(args):
 
 
 def run(args):
+    if args.operation == "onboarding-review":
+        from agentforge.gateway.onboarding_cli import review_command
+
+        return review_command(args)
     if args.operation == "auth-check":
         import json
 
@@ -385,12 +443,22 @@ def add_parser(groups):
         "auth-check", help="Validate private client policy offline"
     )
     check.add_argument("--auth", required=True)
+    review = commands.add_parser(
+        "onboarding-review", help="Owner reviews a local Project request"
+    )
+    review.add_argument("request_id")
+    review.add_argument("--gateway-url", default="http://127.0.0.1:8766")
+    review.add_argument(
+        "--token-file", help="Private owner token; default prompts without echo"
+    )
     for operation in ("client-add", "client-rotate", "client-revoke"):
         command = commands.add_parser(operation)
         command.add_argument(
             "--auth", required=True, help="Private operator policy JSON outside Git"
         )
         command.add_argument("--client-id", required=True)
+        if operation == "client-add":
+            command.add_argument("--onboarding-owner", action="store_true")
         if operation != "client-revoke":
             command.add_argument(
                 "--token-file",
